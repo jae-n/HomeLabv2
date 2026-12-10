@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Daily weather check that only pings you when something changes.
+
+Fetches today's forecast from Open-Meteo, compares it with the previous
+day's saved forecast, and sends a push notification through ntfy if the
+weather changed meaningfully. Run with --test to always send a report.
+"""
+import json
+import sys
+import urllib.request
+from pathlib import Path
+
+# ---- Settings: edit these ---------------------------------------------------
+PLACE = "Your City, ST"
+LAT, LON = 0.0, 0.0                      # your coordinates
+TIMEZONE = "America%2FChicago"           # URL-encoded IANA timezone
+NTFY_URL = "https://ntfy.sh/YOUR-TOPIC"  # use a long random topic name
+# -----------------------------------------------------------------------------
+
+STATE = Path.home() / "weather_last.json"
+URL = (
+    "https://api.open-meteo.com/v1/forecast"
+    f"?latitude={LAT}&longitude={LON}"
+    "&daily=temperature_2m_max,temperature_2m_min,"
+    "precipitation_probability_max,wind_gusts_10m_max"
+    "&temperature_unit=fahrenheit&wind_speed_unit=mph"
+    f"&timezone={TIMEZONE}&forecast_days=2"
+)
+
+
+def fetch():
+    with urllib.request.urlopen(URL, timeout=20) as r:
+        d = json.load(r)["daily"]
+    return {
+        "date": d["time"][0],
+        "high": d["temperature_2m_max"][0],
+        "low": d["temperature_2m_min"][0],
+        "rain": d["precipitation_probability_max"][0] or 0,
+        "gust": d["wind_gusts_10m_max"][0] or 0,
+    }
+
+
+def suggest(t):
+    items = []
+    if t["high"] < 40:
+        items.append("a heavy coat, hat and gloves")
+    elif t["high"] < 55:
+        items.append("a warm jacket")
+    elif t["high"] < 65:
+        items.append("a light jacket")
+    elif t["low"] < 40:
+        items.append("a warm layer for the cold morning")
+    if t["rain"] >= 40:
+        items.append("an umbrella")
+    elif t["rain"] >= 20:
+        items.append("an umbrella, just in case")
+    if t["gust"] >= 30:
+        items.append("something windproof")
+    if t["high"] >= 90:
+        items.append("water and sunscreen")
+    return ", ".join(items) if items else "nothing special, regular clothes are fine"
+
+
+def report(t):
+    return (
+        f"{PLACE}: high {t['high']:.0f}F, low {t['low']:.0f}F, "
+        f"rain {t['rain']:.0f}%, gusts {t['gust']:.0f} mph.\n"
+        f"Bring: {suggest(t)}."
+    )
+
+
+def notify(title, msg):
+    req = urllib.request.Request(
+        NTFY_URL,
+        data=msg.encode("utf-8"),
+        headers={"Title": title, "Priority": "high"},
+    )
+    urllib.request.urlopen(req, timeout=20)
+
+
+def main():
+    if "YOUR-TOPIC" in NTFY_URL or (LAT, LON) == (0.0, 0.0):
+        print("Edit the settings at the top of this file first "
+              "(NTFY_URL and your coordinates).")
+        sys.exit(2)
+
+    try:
+        today = fetch()
+    except Exception as e:
+        print(f"ERROR: {e}")
+        sys.exit(1)
+
+    # Test mode: always send the full report and leave saved history alone.
+    if "--test" in sys.argv:
+        print(report(today))
+        try:
+            notify("Weather test", report(today))
+            print("Sent to ntfy.")
+        except Exception as e:
+            print(f"NOTIFY ERROR: {e}")
+        return
+
+    history = json.loads(STATE.read_text()) if STATE.exists() else {}
+    earlier = sorted(k for k in history if k < today["date"])
+    prev = history[earlier[-1]] if earlier else None
+    history[today["date"]] = today
+    STATE.write_text(json.dumps(dict(sorted(history.items())[-14:])))
+
+    if prev is None:
+        print("NO_CHANGE (first run, saved baseline)")
+        return
+
+    reasons = []
+    if today["rain"] >= 40 and prev["rain"] < 40:
+        reasons.append(f"rain chance {today['rain']:.0f}% (was {prev['rain']:.0f}%)")
+    if prev["high"] - today["high"] >= 10:
+        reasons.append(
+            f"high {today['high']:.0f}F, down {prev['high'] - today['high']:.0f}F")
+    if today["high"] < 60 and prev["high"] >= 60:
+        reasons.append(f"cold: high only {today['high']:.0f}F")
+
+    if reasons:
+        msg = "; ".join(reasons) + "\n" + report(today)
+        print("ALERT: " + msg)
+        try:
+            notify("Weather change", msg)
+        except Exception as e:
+            print(f"NOTIFY ERROR: {e}")
+    else:
+        print("NO_CHANGE")
+
+
+if __name__ == "__main__":
+    main()
